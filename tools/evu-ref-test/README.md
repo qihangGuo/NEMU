@@ -19,7 +19,10 @@ including the RISC-V unbounded-exponent tininess boundaries
 Each checks the entire result register and its three neighbours, compares the
 completion flags, and checks that pre-existing DZ survives completion. Twelve
 additional illegal instructions check register overlap, width and LMUL. The
-trace uses the same byte layout as the RVV math trace below.
+trace uses the same byte layout as the RVV math trace below. Two additional
+VL=1 multiplies clear EFFLAGS and check each underflow boundary independently.
+The `--lowp` regression checks the VL=0 packed E4M3 product against EVCAP bit 37
+in both the base and packed-product reference builds.
 
 ## Scalar-offset slides
 

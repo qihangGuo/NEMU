@@ -502,7 +502,7 @@ static void check_low_precision(const char *trace_path) {
     {0x73, 2, 0, 4, 0}, {0x74, 2, 0, 12, 12}, {0x75, 2, 0, 4, 12},
     {0x70, 2, 0, 8, 12}, {0x27, 2, 0, 8, 12}, {0x2e, 2, 0, 4, 0},
     {0x2d, 1, 0, 8, 0}, {0x2c, 2, 1, 8, 0}, {0x79, 2, 0, 12, 12},
-    {0x7b, 2, 0, 4, 12}, {0x2f, 2, 0, 8, 0}, {0x7e, 2, 0, 8, 0}
+    {0x7b, 2, 0, 4, 12}, {0x7e, 2, 0, 8, 0}
   };
   for (unsigned index = 0; index < sizeof(invalid) / sizeof(invalid[0]); ++index) {
     const unsigned *entry = invalid[index];
@@ -510,6 +510,23 @@ static void check_low_precision(const char *trace_path) {
     const CPU_state state = run_raw(insn(entry[0], entry[1], entry[3], entry[4], 4), 0);
     CHECK(state.mcause == 2 && pending() == 0);
   }
+  // At VL=0 an implemented packed product completes without changing vd or flags.
+  write_evu_csr(0x8c0, (UINT64_C(1) << 40) | (UINT64_C(16) << 32));
+  write_evu_csr(0x8c1, 8);
+  uint8_t before[VLEN_BYTES], after[VLEN_BYTES];
+  read_reg(8, before);
+  const uint32_t product = insn(0x2f, 2, 8, 0, 4);
+  if (saved[0xcd1] & (UINT64_C(1) << 37)) {
+    evu(product, 0, 0);
+  } else {
+    CHECK(run_raw(product, 0).mcause == 2);
+  }
+  CHECK(pending() == 0);
+  read_reg(8, after);
+  CHECK(memcmp(before, after, sizeof(after)) == 0);
+  uint64_t state[13];
+  CHECK(get_csr(state, sizeof(state)) == 0 && state[5] == 8);
+  write_evu_csr(0x8c1, saved[0x8c1]);
   write_evu_csr(0x8c0, saved[0x8c0]);
   if (trace) fclose(trace);
   printf("EVU low precision: %u cases, 18 operations, tails, flags, scales and illegal encodings passed\n", cases);
@@ -587,6 +604,24 @@ static void check_bf16_arithmetic(const char *path) {
       }
     }
   }
+  // Both products round to the smallest normal BF16. Test UF independently
+  // so another lane or an old sticky flag cannot mask a spurious underflow.
+  for (unsigned i = 8; i < 10; ++i) {
+    const struct bf16_case *p = &pairs[1][i];
+    copy_mem(0x80074000, (void *)&p->a, sizeof(p->a), true);
+    copy_mem(0x80074800, (void *)&p->b, sizeof(p->b), true);
+    evu(setvli_insn(8, 0, 10), 1, 0);
+    load_reg(4, 0x80074000, 1);
+    load_reg(12, 0x80074800, 1);
+    evu(setvli_insn(16, 0, 10), 1, 0);
+    write_evu_csr(0x8c1, 0);
+    evu(insn(0x7d, 2, 8, 12, 4), 0, p->flags);
+    uint16_t actual[VLEN_BYTES / 2];
+    uint64_t state[13];
+    read_reg(8, actual);
+    CHECK(actual[0] == p->result);
+    CHECK(get_csr(state, sizeof(state)) == 0 && state[5] == p->flags);
+  }
   for (unsigned op = 0x7c; op <= 0x7d; ++op) {
     const unsigned invalid[][4] = {{16,2,8,8}, {16,2,4,12}, {16,1,8,12},
                                     {8,2,8,12}, {17,2,8,12}, {23,2,8,12}};
@@ -598,7 +633,7 @@ static void check_bf16_arithmetic(const char *path) {
   }
   copy_csrs(saved, true);
   if (trace) CHECK(fclose(trace) == 0);
-  printf("EVU packed BF16 arithmetic: %u register/flags cases and 12 illegal cases passed\n", cases);
+  printf("EVU packed BF16 arithmetic: %u register/flags cases, 2 isolated UF cases and 12 illegal cases passed\n", cases);
 }
 
 static void check_scalar_fp_forms(void) {
