@@ -502,7 +502,7 @@ static void check_low_precision(const char *trace_path) {
     {0x73, 2, 0, 4, 0}, {0x74, 2, 0, 12, 12}, {0x75, 2, 0, 4, 12},
     {0x70, 2, 0, 8, 12}, {0x27, 2, 0, 8, 12}, {0x2e, 2, 0, 4, 0},
     {0x2d, 1, 0, 8, 0}, {0x2c, 2, 1, 8, 0}, {0x79, 2, 0, 12, 12},
-    {0x7b, 2, 0, 4, 12}, {0x2f, 2, 0, 8, 0}, {0x7c, 2, 0, 8, 0}
+    {0x7b, 2, 0, 4, 12}, {0x2f, 2, 0, 8, 0}, {0x7e, 2, 0, 8, 0}
   };
   for (unsigned index = 0; index < sizeof(invalid) / sizeof(invalid[0]); ++index) {
     const unsigned *entry = invalid[index];
@@ -513,6 +513,92 @@ static void check_low_precision(const char *trace_path) {
   write_evu_csr(0x8c0, saved[0x8c0]);
   if (trace) fclose(trace);
   printf("EVU low precision: %u cases, 18 operations, tails, flags, scales and illegal encodings passed\n", cases);
+}
+
+static void check_bf16_arithmetic(const char *path) {
+  struct bf16_case { uint16_t a, b, result; uint8_t flags; };
+  static const struct bf16_case pairs[][10] = {
+    {{0x3f80,0x3b80,0x3f80,1}, {0x3f81,0x3b80,0x3f82,1}, {1,1,2,0},
+     {0x7f80,0xff80,0x7fc0,16}, {0x7f7f,0x7f7f,0x7f80,5}, {0x8000,0x8000,0x8000,0},
+     {0x7fc1,0x4000,0x7fc0,0}, {0x7f81,0x3f80,0x7fc0,16},
+     {0x0080,0x3f7f,0x3f7f,1}, {0x0092,0x3f60,0x3f60,1}},
+    {{0x0080,0x3f7f,0x0080,3}, {1,0x3f00,0,3}, {0x0080,0x3f00,0x0040,0},
+     {0,0x7f80,0x7fc0,16}, {0x7f7f,0x4000,0x7f80,5}, {0x8000,0x4000,0x8000,0},
+     {0x7fc1,0x4000,0x7fc0,0}, {0x7f81,0x3f80,0x7fc0,16},
+     {0x0080,0x3f7f,0x0080,3}, {0x0092,0x3f60,0x0080,1}}
+  };
+  const unsigned lengths[] = {0, 1, 15, 16, 17, 31, 33, 128};
+  uint64_t saved[4096];
+  copy_csrs(saved, false);
+  FILE *trace = path ? fopen(path, "w") : NULL;
+  CHECK(!path || trace);
+  unsigned cases = 0;
+  for (unsigned op = 0; op < 2; ++op) {
+    for (unsigned pattern = 0; pattern < 2; ++pattern) {
+      uint16_t a[4 * VLEN_BYTES / 2] = {0}, b[2 * VLEN_BYTES / 2] = {0};
+      uint16_t result[128];
+      uint8_t lane_flags[128];
+      uint8_t old[4 * VLEN_BYTES];
+      memset(old, 0xa5, sizeof(old));
+      for (unsigned i = 0; i < 128; ++i) {
+        // First isolate one inexact lane amongst exact signed zeros. Then
+        // interleave exceptional and regular inputs across packed beats.
+        const struct bf16_case *p = &pairs[op][pattern ? (i + 3) % 10 : (i ? 5 : 0)];
+        a[i] = p->a;
+        b[i] = p->b;
+        result[i] = p->result;
+        lane_flags[i] = p->flags;
+      }
+      copy_mem(0x80074000, a, sizeof(a), true);
+      copy_mem(0x80074800, b, sizeof(b), true);
+      copy_mem(0x80074c00, old, sizeof(old), true);
+      for (unsigned k = 0; k < sizeof(lengths)/sizeof(lengths[0]); ++k) {
+        const unsigned vl = lengths[k];
+        evu(setvli_insn(0, 0, 10), VLEN_BYTES, 0);
+        for (unsigned r = 0; r < 4; ++r) {
+          load_reg(4 + r, 0x80074000 + r * VLEN_BYTES, 0);
+          load_reg(8 + r, 0x80074c00 + r * VLEN_BYTES, 0);
+        }
+        for (unsigned r = 0; r < 2; ++r) load_reg(12 + r, 0x80074800 + r * VLEN_BYTES, 0);
+        evu(setvli_insn(16, 0, 10), vl, 0);
+        write_evu_csr(0x8c1, 8);
+        uint16_t expected[4 * VLEN_BYTES / 2], actual[4 * VLEN_BYTES / 2];
+        memcpy(expected, old, sizeof(expected));
+        uint8_t flags = 0;
+        for (unsigned i = 0; i < vl; ++i) {
+          expected[i] = result[i];
+          flags |= lane_flags[i];
+        }
+        const uint32_t instruction = insn(op ? 0x7d : 0x7c, 2, 8, 12, 4);
+        evu(instruction, 0, flags);
+        for (unsigned r = 0; r < 4; ++r) read_reg(8 + r, actual + r * VLEN_BYTES / 2);
+        CHECK(memcmp(actual, expected, sizeof(expected)) == 0);
+        uint64_t state[13];
+        CHECK(get_csr(state, sizeof(state)) == 0 && state[5] == (8 | flags));
+        if (trace) {
+          fprintf(trace, "%08x 16 %u %u 0", instruction, vl, flags);
+          const uint8_t *buffers[] = {(uint8_t *)a, (uint8_t *)b, (uint8_t *)actual};
+          const size_t sizes[] = {sizeof(a), sizeof(b), sizeof(actual)};
+          for (unsigned n = 0; n < 3; ++n)
+            for (size_t j = 0; j < sizes[n]; ++j) fprintf(trace, " %02x", buffers[n][j]);
+          fputc('\n', trace);
+        }
+        ++cases;
+      }
+    }
+  }
+  for (unsigned op = 0x7c; op <= 0x7d; ++op) {
+    const unsigned invalid[][4] = {{16,2,8,8}, {16,2,4,12}, {16,1,8,12},
+                                    {8,2,8,12}, {17,2,8,12}, {23,2,8,12}};
+    for (unsigned n = 0; n < sizeof(invalid)/sizeof(invalid[0]); ++n) {
+      const unsigned *c = invalid[n];
+      evu(setvli_insn(c[0], 0, 10), 1, 0);
+      CHECK(run_raw(insn(op, c[1], c[2], c[3], 4), 0).mcause == 2 && pending() == 0);
+    }
+  }
+  copy_csrs(saved, true);
+  if (trace) CHECK(fclose(trace) == 0);
+  printf("EVU packed BF16 arithmetic: %u register/flags cases and 12 illegal cases passed\n", cases);
 }
 
 static void check_scalar_fp_forms(void) {
@@ -1327,7 +1413,7 @@ static void check_csr_isolation(void) {
   CHECK((csr_good(0xcd1, 2, 0) & 255) == 2);
   CHECK(((csr_good(0xcd1, 2, 0) >> 8) & 255) == 0);
   CHECK(csr_good(0xcd1, 2, 0) & (UINT64_C(1) << 27));
-  CHECK(((csr_good(0xcd1, 2, 0) >> 29) & 31) == 31);
+  CHECK(((csr_good(0xcd1, 2, 0) >> 29) & 63) == 63);
   CHECK(csr_insn(0xcd0, 1, 0).mcause == 2);
   csr_good(0xbc8, 1, 1);
   const uint64_t enable = UINT64_C(1) << 40;
@@ -1398,7 +1484,8 @@ static void check_csr_isolation(void) {
 
 int main(int argc, char **argv) {
   CHECK(argc == 2 || argc == 3 || (argc == 4 &&
-    (strcmp(argv[2], "--replay") == 0 || strcmp(argv[2], "--rvv-math") == 0 || strcmp(argv[2], "--lowp") == 0 || strcmp(argv[2], "--blocks") == 0)));
+    (strcmp(argv[2], "--replay") == 0 || strcmp(argv[2], "--rvv-math") == 0 || strcmp(argv[2], "--lowp") == 0 ||
+     strcmp(argv[2], "--blocks") == 0 || strcmp(argv[2], "--bf16-arithmetic") == 0)));
   void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
   if (!library) {
     fprintf(stderr, "%s\n", dlerror());
@@ -1452,6 +1539,11 @@ int main(int argc, char **argv) {
   csrs[0xbc8] = 1;
   copy_csrs(csrs, true);
   set_async(true);
+  if (argc == 4 && strcmp(argv[2], "--bf16-arithmetic") == 0) {
+    check_bf16_arithmetic(argv[3]);
+    dlclose(library);
+    return 0;
+  }
   if (argc == 4 && strcmp(argv[2], "--blocks") == 0) {
     check_blocks(argv[3]);
     dlclose(library);
@@ -1473,6 +1565,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   check_rvv_math(NULL);
+  check_bf16_arithmetic(NULL);
   check_slides();
   check_vector_add_sequence();
   check_maximum_group_memory();

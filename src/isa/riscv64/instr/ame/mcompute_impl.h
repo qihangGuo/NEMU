@@ -42,6 +42,7 @@ typedef enum {
 
 typedef enum {
   FLOAT_MMACC_UNSUPPORTED,
+  FLOAT_MMACC_E4M3_E4M3_FP32,
   FLOAT_MMACC_FP16_FP16_FP16,
   FLOAT_MMACC_FP16_FP16_FP32,
   FLOAT_MMACC_BF16_BF16_FP32,
@@ -59,6 +60,7 @@ float_mmacc_type_t get_float_mmacc_type(
 mmacc_type_t get_mmacc_type(mcfg_t s1cfg, mcfg_t s2cfg, mcfg_t dcfg);
 
 #ifndef CONFIG_FPU_NONE
+uint32_t ame_widen_e4m3fn(uint8_t code);
 void ame_fp_matrix_begin(uint32_t rm);
 uint32_t ame_fp_matrix_end(void);
 #endif // CONFIG_FPU_NONE

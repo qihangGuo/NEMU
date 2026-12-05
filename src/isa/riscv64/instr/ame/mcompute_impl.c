@@ -19,6 +19,7 @@
 #ifdef CONFIG_RV_AME
 
 #include "mcompute_impl.h"
+#include "../evu/lowp.h"
 #include <cpu/cpu.h>
 #include <fenv.h>
 #include <float.h>
@@ -29,6 +30,10 @@
 #include "mcommon.h"
 
 #ifndef CONFIG_FPU_NONE
+uint32_t ame_widen_e4m3fn(uint8_t code) {
+  return evu_lowp_widen(code, evu_lowp_op(EVU_CVT_F32_E4M3), 0).bits;
+}
+
 void isa_fp_rm_check(uint32_t rm);
 
 void ame_fp_matrix_begin(uint32_t rm) {
@@ -140,6 +145,10 @@ int_mmacc_type_t get_int_mmacc_type(
 float_mmacc_type_t get_float_mmacc_type(
   uint64_t d_type, uint64_t s1_type, uint64_t s2_type
 ) {
+  if (d_type == MTYPECODE_FP32 &&
+      s1_type == MTYPECODE_FP8E4M3 && s2_type == MTYPECODE_FP8E4M3) {
+    return FLOAT_MMACC_E4M3_E4M3_FP32;
+  }
   if (d_type == MTYPECODE_FP16 &&
       s1_type == MTYPECODE_FP16 && s2_type == MTYPECODE_FP16) {
     return FLOAT_MMACC_FP16_FP16_FP16;

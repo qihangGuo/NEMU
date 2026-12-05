@@ -104,7 +104,10 @@ static uint64_t evu_csr_peek(uint32_t addr) {
   case 0xcd0: return EVU_VLEN_BYTES;
   case 0xcd1: return UINT64_C(2) | (UINT64_C(7) << 16) | (UINT64_C(1) << 24) |
     (UINT64_C(1) << 26) | (UINT64_C(1) << 27) | (UINT64_C(1) << 28) | (UINT64_C(1) << 29) |
-    (UINT64_C(1) << 30) | (UINT64_C(1) << 31) | (UINT64_C(1) << 32) | (UINT64_C(1) << 33);
+    (UINT64_C(1) << 30) | (UINT64_C(1) << 31) | (UINT64_C(1) << 32) | (UINT64_C(1) << 33) |
+    (UINT64_C(1) << 34) |
+    ((uint64_t)MUXDEF(CONFIG_CUSTOM_EVU_MATRIX_OPERANDS, 1, 0) << 36) |
+    ((uint64_t)MUXDEF(CONFIG_CUSTOM_EVU_PACKED_E4M3_PRODUCT, 1, 0) << 37);
   case 0xcd2: return cpu.evu.status;
   case 0xcd3: return cpu.evu.cause;
   case 0xcd4: return cpu.evu.epc;
@@ -340,7 +343,9 @@ static bool is_control(uint32_t opcode) {
 }
 
 static bool is_supported_opcode(uint32_t opcode) {
-  if (evu_rvv_math(opcode) || evu_low_precision(opcode)) return true;
+  if (opcode == EVU_PACKED_E4M3_PRODUCT) return MUXDEF(CONFIG_CUSTOM_EVU_PACKED_E4M3_PRODUCT, true, false);
+  if (opcode == EVU_NATIVE) return MUXDEF(CONFIG_CUSTOM_EVU_MATRIX_OPERANDS, true, false);
+  if (evu_rvv_math(opcode) || evu_low_precision(opcode) || evu_bf16_arith(opcode)) return true;
   switch (opcode) {
   case EVU_ADD:
   case EVU_BLOCK_AMAX:
@@ -399,7 +404,7 @@ static bool valid_width(uint32_t opcode, uint32_t sew) {
     return true;
   if (sew > 2)
     return false;
-  if (evu_low_precision(opcode)) return sew == 2;
+  if (evu_low_precision(opcode) || evu_packed_arith(opcode) || opcode == EVU_NATIVE) return sew == 2;
   if (opcode == EVU_BLOCK_AMAX || opcode == EVU_BLOCK_PACK) return sew == 2;
   if (opcode == EVU_FWCVT_FF || opcode == EVU_FNCVT_FF) return sew == 1;
   if (opcode == EVU_FCVT_XF || opcode == EVU_FCVT_FX) return sew == 2;
@@ -440,6 +445,15 @@ void evu_execute(Decode *s, uint32_t instr, uint64_t base) {
   }
 
   const EvuVType current = evu_current_vtype();
+  if (opcode == EVU_NATIVE) {
+    const unsigned vd = (instr >> 7) & 31, vs2 = (instr >> 20) & 31;
+    const unsigned family = (base >> 5) & 7, mode = (base >> 8) & 255;
+    const unsigned vl = evu_current_vl(2);
+    const bool length_ok = mode >= 24 && mode <= 26 ? vl == 32 : vl >= 1 && vl <= 16;
+    if ((base >> 16) || family != 7 || mode < 16 || mode > 28 || !length_ok ||
+        current.sew != 2 || current.lmul || cpu.evu.vstart || vd == (base & 31) || vd == vs2)
+      longjmp_exception(EX_II);
+  }
   if (opcode == EVU_BLOCK_AMAX || opcode == EVU_BLOCK_PACK) {
     const bool amax = opcode == EVU_BLOCK_AMAX;
     if (current.lmul != 0 || current.sew != 2 || cpu.evu.vstart != 0 ||
@@ -447,12 +461,13 @@ void evu_execute(Decode *s, uint32_t instr, uint64_t base) {
         (amax ? (((instr >> 15) & 31) >= 4 || ((instr >> 7) & 31) == ((instr >> 20) & 31))
               : (base >> 14) != 0)) longjmp_exception(EX_II);
   }
-  if (evu_low_precision(opcode)) {
+  if (evu_low_precision(opcode) || evu_packed_arith(opcode)) {
     const unsigned dest = (instr >> 7) & 31;
     const unsigned source1 = (instr >> 15) & 31;
     const unsigned source2 = (instr >> 20) & 31;
+    const bool reads_source1 = evu_lowp_scaled(opcode) || evu_packed_arith(opcode);
     if (current.lmul != 0 || cpu.evu.vstart != 0 || dest == source2 ||
-        (evu_lowp_scaled(opcode) ? dest == source1 : source1 != 0)) longjmp_exception(EX_II);
+        (reads_source1 ? dest == source1 : source1 != 0)) longjmp_exception(EX_II);
   }
   if (evu_scalar_form(raw_opcode) && (current.lmul != 0 || (cpu.evu.configured && current.sew != 2)))
     longjmp_exception(EX_II);

@@ -142,6 +142,7 @@ def_EHelper(mmacc) {
         FPCALL_TYPE = FPCALL_BF16;
         break;
       case FLOAT_MMACC_FP32_FP32_FP32:
+      case FLOAT_MMACC_E4M3_E4M3_FP32:
         FPCALL_TYPE = FPCALL_W32;
         break;
       case FLOAT_MMACC_UNSUPPORTED:
@@ -154,6 +155,11 @@ def_EHelper(mmacc) {
         for (uint64_t k = 0; k < tile_k; k++) {
           get_mreg(ts1, i, k, &tmp_reg[1], s1size, false);
           get_mreg(ts2, j, k, &tmp_reg[2], s2size, false);
+          if (float_mmacc_type == FLOAT_MMACC_E4M3_E4M3_FP32) {
+            // Every finite E4M3FN operand expands exactly to binary32.
+            tmp_reg[1] = ame_widen_e4m3fn(tmp_reg[1]);
+            tmp_reg[2] = ame_widen_e4m3fn(tmp_reg[2]);
+          }
 
           get_mreg(td, i, j, &tmp_reg[0], dsize, false);
           rtl_hostcall(s, HOSTCALL_MFP, &tmp_reg[0], &tmp_reg[1], &tmp_reg[2],

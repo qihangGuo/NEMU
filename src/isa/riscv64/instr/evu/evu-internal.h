@@ -90,6 +90,10 @@ enum {
   EVU_NSRL_IMM = 0x6e,
   EVU_BLOCK_AMAX = 0x76,
   EVU_BLOCK_PACK = 0x77,
+  EVU_PACKED_E4M3_PRODUCT = 0x2f,
+  EVU_BF16_ADD = 0x7c,
+  EVU_BF16_MUL = 0x7d,
+  EVU_NATIVE = 0x7e,
   /* Retired SETMASK opcode 0x4d remains reserved. */
   /* Retired fixed-point QuantToCute (0x4c) and SETCFG (0x4e) are reserved. */
   /* Retired VRF quantization opcode 0x4f remains reserved. */
@@ -120,6 +124,14 @@ static inline uint32_t evu_canonical_opcode(uint32_t opcode) {
   case EVU_FREC7_E0: return EVU_FREC7;
   default: return opcode;
   }
+}
+
+static inline bool evu_bf16_arith(uint32_t opcode) {
+  return opcode == EVU_BF16_ADD || opcode == EVU_BF16_MUL;
+}
+
+static inline bool evu_packed_arith(uint32_t opcode) {
+  return evu_bf16_arith(opcode) || opcode == EVU_PACKED_E4M3_PRODUCT;
 }
 
 static inline bool evu_rvv_math(uint32_t opcode) {

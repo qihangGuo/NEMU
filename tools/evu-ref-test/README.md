@@ -8,6 +8,19 @@ rejection of the retired opcodes
 `0x09/0x0b/0x18/0x19/0x1a/0x38/0x4c/0x4d/0x4e/0x4f/0x50/0x5e` without modifying v0.
 These encodings remain illegal; the dedicated quantization test is retired.
 
+## Packed BF16 arithmetic
+
+For packed BF16 add and multiply, run
+`evu_compute_ref_test <reference.so> --bf16-arithmetic <trace-file>`.
+The 32 records include both operations at eight lengths and two input patterns,
+including the RISC-V unbounded-exponent tininess boundaries
+`0x0080*0x3f7f -> 0x0080, UF|NX` and
+`0x0092*0x3f60 -> 0x0080, NX`.
+Each checks the entire result register and its three neighbours, compares the
+completion flags, and checks that pre-existing DZ survives completion. Twelve
+additional illegal instructions check register overlap, width and LMUL. The
+trace uses the same byte layout as the RVV math trace below.
+
 ## Scalar-offset slides
 
 On the server, `evu_compute_ref_test <reference.so> --slide` runs 216

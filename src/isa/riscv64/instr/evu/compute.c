@@ -4,6 +4,8 @@
 #include "../../local-include/intr.h"
 #include "../rvv/vfexp2.h"
 #include "evu-internal.h"
+#include "native-arithmetic.h"
+#include "matrix-operands.h"
 #include <cpu/cpu.h>
 #include <rtl/fp.h>
 #include <rtl/rtl.h>
@@ -310,6 +312,19 @@ static void execute_fp_ew(Decode *s, EvuJob *job, const uint8_t *vs2, const uint
   fill_tail(output, vl, vlmax, job->sew, evu_current_vtype().vta);
 }
 
+static void execute_bf16(EvuJob *job, const uint8_t *vs2, const uint8_t *vs1, uint32_t vl) {
+  job->uses_fp = true;
+  for (unsigned i = 0; i < vl; ++i) {
+    const float64_t a = bf16_to_f64((bfloat16_t){ .v = get_element(vs2, i, 1) });
+    const float64_t b = bf16_to_f64((bfloat16_t){ .v = get_element(vs1, i, 1) });
+    // Binary64 holds the exact BF16 product, including extreme exponents. An
+    // addition that loses bits in binary64 has an addend far below half a BF16 ulp.
+    const float64_t wide = job->opcode == EVU_BF16_ADD ? f64_add(a, b) : f64_mul(a, b);
+    const bfloat16_t result = f64_to_bf16(wide);
+    set_element(job->output, i, 1, result.v);
+  }
+}
+
 static void execute_reduce(EvuJob *job, const uint8_t *vs2, const uint8_t *vs1, uint8_t *output, uint32_t vl) {
   if (vl == 0)
     return;
@@ -472,6 +487,29 @@ static void execute_rvv_math(EvuJob *job, const uint8_t *source, const uint8_t *
   }
 }
 
+static void execute_matrix_operand(EvuJob *job, const uint8_t *a, const uint8_t *b, unsigned vl) {
+  const unsigned mode = (job->base >> 8) & 255;
+  uint8_t *vd = job->output;
+  job->uses_fp = true;
+  if (mode >= 24 && mode <= 26) {
+    set_element(vd, 0, 2, matrix_dot(mode, a, b, get_element(vd, 1, 2), get_element(vd, 2, 2),
+      get_element(vd, 0, 2)));
+    return;
+  }
+  const bool decode = mode == 18 || mode == 19 || mode == 22 || mode == 23 || mode == 28;
+  const bool nibble = mode <= 19 || mode >= 27;
+  for (unsigned i = 0; i < vl; i++) {
+    uint32_t input = decode ? native_low_code(a, i, nibble) : get_element(a, i, 2);
+    EvuLowpResult r = matrix_convert(mode, input, b[0]);
+    softfloat_exceptionFlags |= r.flags;
+    if (decode) set_element(vd, i, 2, r.bits);
+    else if (nibble) {
+      unsigned shift = 4 * (i % 2);
+      vd[i / 2] = (vd[i / 2] & ~(15u << shift)) | ((r.bits & 15) << shift);
+    } else vd[i] = r.bits;
+  }
+}
+
 static void math_register_groups(const EvuJob *job, uint32_t lmul, unsigned *source_count,
                                  unsigned *dest_count) {
   const unsigned ordinary = evu_lmul_regs(lmul);
@@ -509,7 +547,7 @@ void evu_compute_execute(Decode *s, EvuJob *job) {
     longjmp_exception(EX_II);
   if (evu_rvv_math(job->opcode)) math_register_groups(job, vt.lmul, &input_regs, &dest_regs);
   read_group(vs2, job->vs2, input_regs);
-  if (job->opcode == EVU_BLOCK_PACK)
+  if (job->opcode == EVU_BLOCK_PACK || job->opcode == EVU_NATIVE)
     read_group(vs1, job->base & 31, 1);
   else if (job->opcode != EVU_BLOCK_AMAX && job->opcode != EVU_EXP2 && job->opcode != EVU_GATHER_IMM && !slide &&
       (!evu_rvv_math(job->opcode) || job->opcode == EVU_FSGNJX))
@@ -529,7 +567,9 @@ void evu_compute_execute(Decode *s, EvuJob *job) {
   softfloat_roundingMode = softfloat_round_near_even;
   softfloat_detectTininess = softfloat_tininess_afterRounding;
 
-  if (job->opcode == EVU_BLOCK_AMAX) {
+  if (job->opcode == EVU_NATIVE) {
+    execute_matrix_operand(job, vs2, vs1, vl);
+  } else if (job->opcode == EVU_BLOCK_AMAX) {
     job->uses_fp = true;
     for (unsigned group = 0; group < 4; ++group) {
       rtlreg_t maximum = 0;
@@ -569,6 +609,20 @@ void evu_compute_execute(Decode *s, EvuJob *job) {
   } else if (evu_rvv_math(job->opcode)) {
     execute_rvv_math(job, vs2, vs1, vl);
   } else switch (job->opcode) {
+  case EVU_PACKED_E4M3_PRODUCT:
+    job->uses_fp = true;
+    if (!vl) job->writes_vrf = false;
+    for (unsigned i = 0; i < vl; ++i) {
+      const float32_t a = native_widen(vs2[i], EVU_CVT_F32_E4M3);
+      const float32_t b = native_widen(vs1[i], EVU_CVT_F32_E4M3);
+      set_element(job->output, i, 2, f32_mul(a, b).v);
+    }
+    break;
+  case EVU_BF16_ADD:
+  case EVU_BF16_MUL:
+    if (vl) execute_bf16(job, vs2, vs1, vl);
+    else job->writes_vrf = false;
+    break;
   case EVU_ADD:
   case EVU_SUB:
   case EVU_AND:
